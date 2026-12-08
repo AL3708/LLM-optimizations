@@ -246,6 +246,12 @@
 
 ---
 
+## 🖥️ OTHER HARDWARE
+
+- [Tesla V100 (SM70) — vLLM/ReVolta MoE serving](V100-vLLM-ReVolta.md)
+
+---
+
 ## 🧭 AI AGENT DIAGNOSTIC TELEMETRY & DECISION MATRIX
 
 > **Telemetry Activation:** Run `GGML_MOE_POOL_STATS=1 ./llama-server ...` or `rustingstrata bench` to inspect runtime metrics.
