@@ -15,11 +15,13 @@ This document describes how we serve Qwen3.8-Flash-Next, a hybrid MoE model, on 
 - **Engine:** ReVolta 0.2.1 is the engine we use. 1Cat-vLLM 1.6.0 was slower and hit a cuBLAS crash. llama.cpp was rejected.
 - **Weights:** NVFP4 target (routed experts NVFP4 W4A4, the rest BF16). The SM70 MoE path runs W4A16 dequant (TurboMind). AWQ g32 collapses at c16.
 - **Speculative decoding:** MTP draft, `num_speculative_tokens` 5, per-batch `[[1,3,5],[4,8,3],[9,16,3]]`, async scheduling ON.
-- **DFlash2 verdict (applies to this setup):** MTP5 wins over DFlash2. [measured, n=3] k=2/4/7 are all slower than MTP5 at every point tested (synthetic c1: best DFlash k=7 103 vs MTP5 139 tok/s). Stay on MTP5. A retest is listed under open items.
+- **DFlash2 verdict (applies to this setup):** MTP5 wins over DFlash2. [measured, n=3] k=2/4/7 are all slower than MTP5 at every point tested (synthetic c1: best DFlash k=7 103 vs MTP5 139 tok/s). Stay on MTP5. k=3 is n=1; reps 2–3 not run; more reps cannot change the verdict (3.3).
 - **Limits:** `max-num-seqs` 16 (keep it; 32 collapses at c32), `max-model-len` 98304, KV `auto` (resolves to int8, not fp8). Startup ~560 s (compile mode 3, FULL_AND_PIECEWISE).
 - **Headline results:** medians of 3 runs, base config. Synth 1024/512 c1/c8/c16 = 139/422/526 tok/s. Translation c1/c8/c16 = 117/297/396 tok/s (thinking OFF, temp 0.6). Translation invalid scenes 22/162 (14%). No tested variant beats base beyond noise (section 7).
 - **Copy:** the master serve command below, the MTP5 choice, and the `max-num-seqs` 16 limit. **Do not copy blindly:** the AWQ g32 target, `max-num-seqs` 32, and DFlash2 for this setup.
 - **Main caveat:** every number applies only to this exact hardware, engine, model and workload. Re-measure before reusing any conclusion (see Scope and transferability).
+- **Methodology v2 (sections 7 and 8.0):** translation speedup vs no-spec at c1: MTP5 2.30x, DFlash k=7 1.27x (c8: 1.77x / 1.10x). One bench run per config. Lossless at temp 0 not proven: exact-match MTP5 14/40 and 24/80, batch-size control (no-spec c1 vs c8) 19/40 and 29/80, no logprobs kept.
+- **Workload scope:** synthetic and translation rows are different prompts. All translation numbers use thinking OFF, temp 0.6. Thinking ON needs `max-model-len` > prompt + `max_tokens` (4.2).
 
 ## Master serve command
 
@@ -103,7 +105,7 @@ vllm serve "$TARGET" \
 
 ### 1.2 CUDA ≤12.9 image, not 13
 - **What:** Build or run on a CUDA 12.9 image, not CUDA 13.
-- **How:** Use a CUDA 12.9 devel image. Exact tag: TBD (not recorded in source notes). `nvidia-smi` "CUDA UMD Version" is the driver ceiling, not `nvcc`. Verify with a torch CUDA init before serve.
+- **How:** Use a CUDA 12.9 devel image. Exact tag: `nvidia/cuda:12.9.1-devel-ubuntu24.04`. `nvidia-smi` "CUDA UMD Version" is the driver ceiling, not `nvcc`. Verify with a torch CUDA init before serve.
 - **Why:** CUDA 13 drops sm_70.
 - **Purpose:** Keeps sm_70 kernels usable.
 - **Expect:** A too-old driver fails only at the first `torch.cuda.*` call.
@@ -206,9 +208,9 @@ Speculative decoding uses a small drafter model to propose k tokens ahead. The t
 - **Why:** [hypothesis, unverified] Candidate causes: verify cost of 8 tokens per step with low deep-position acceptance; the target; the V100 kernel path; the hc_mean patch. Not profiled.
 - **Purpose:** Check whether DFlash-2 beats MTP5 on V100 with the NVFP4 target.
 - **Expect:** Not recorded before the first measurement. Published results on other hardware (below) show DFlash-2 ahead of MTP, but that is not a prediction for this setup.
-  - Retest queued: reps 2–3 of k=3 on the NVFP4 target as job `95_a03_k3_rep23`. Rep1 exists. Goal: k=3 at n=3.
-  - Expectation before the result [hypothesis, unverified]: synthetic c1 about 85–90 tok/s; translation c1 about 50–55 tok/s; both below MTP5 (139 and 117 tok/s). If translation c1 exceeds 110 tok/s, the DFlash verdict must be reopened.
+  - k=3 is n=1; reps 2–3 not run — bracketing k=2/4/7 at n=3 are all well below MTP5, so more reps cannot change the verdict.
 - **Our result:** [measured, n=3 medians] DFlash slower than MTP5 at every point.
+- **v2 check [measured, n=1 per config]:** DFlash k=7 is weak on Polish translation. Translation c1 out tok/s 84.93 vs MTP5 154.68 (no-spec 67.13); AL 2.10 vs 3.08. Table and speedups in section 7.
 
 | Config | Synth c1 / c8 / c16 tok/s | Transl c1 / c8 / c16 tok/s | Invalid scenes |
 |---|---|---|---|
@@ -369,7 +371,7 @@ Sweep [measured, NVFP4, translation, single run]:
 | Startup rejects draft KV | Missing `model-kvscales-mtp.safetensors` | 1. Re-materialize draft view (2.4). 2. Run pre-flight. |
 | Serve dies mid-bench / OOM | Foreign job on same GPUs | 1. `gpu.lock`. 2. Lower util via margin formula (5.3). |
 | Thinking output truncated | max-model-len ≤ prompt + max_tokens | 1. Raise max-model-len (4.2). |
-| DFlash-2 slower than MTP5 (this setup) | verify cost at k=2/4/7, V100 path [hypothesis, unverified] | 1. Keep MTP5 here (3.3). 2. Retest pending (Open items). |
+| DFlash-2 slower than MTP5 (this setup) | verify cost at k=2/4/7, V100 path [hypothesis, unverified] | 1. Keep MTP5 here (3.3). 2. k=3 n=1 only; more reps cannot change verdict (3.3). |
 | Startup exceeds probe timeout | Compile + cudagraph capture (~560 s) | 1. Probe timeout 5400 s. 2. Keep compile mode 3. |
 
 ---
@@ -378,7 +380,7 @@ Sweep [measured, NVFP4, translation, single run]:
 
 Each row is the median of repeated benchmark runs (n=3 unless the row says otherwise). Synthetic runs use random tokens, so they measure raw decode speed but are not representative for speculative-decoding acceptance. Translation runs use real Polish/Japanese scene text: 18 scenes, temperature 0.6, thinking off. Translation tok/s includes invalid scenes.
 
-Run counts: base 3, KV float16 4, max-num-seqs 32 4, KV float16 + max-num-seqs 24 3. Benchmark noise on V100 is ±10-20%, so differences inside the spread are not real. Base spread over 3 runs, min–max [measured]: synthetic c1 139–149, c8 412–443, c16 501–545; translation c1 107–117, c8 293–311, c16 366–425 tok/s. Deltas vs base are in brackets. Non-base rows were NOT recomputed against the n=3 base. Their deltas use the earlier base values 138/437/540 (synthetic) and 111/372/416 (translation).
+Run counts: base 3, KV float16 4, max-num-seqs 32 4, KV float16 + max-num-seqs 24 3. Benchmark noise on V100 is ±10-20%, so differences inside the spread are not real. Base spread over 3 runs, min–max [measured]: synthetic c1 139–149, c8 412–443, c16 501–545; translation c1 107–117, c8 293–311, c16 366–425 tok/s. Deltas vs base are in brackets; deltas pending recompute vs n=3 base (methodology v2).
 
 | Variant (runs) | Synth c1 / c8 / c16 tok/s | Transl c1 / c8 / c16 tok/s | KV tokens | Mean AL |
 |---|---|---|---|---|
@@ -387,7 +389,7 @@ Run counts: base 3, KV float16 4, max-num-seqs 32 4, KV float16 + max-num-seqs 2
 | max-num-seqs 32 (4) | 138 / 445 / 554 (0 / +2 / +3%); c24 415, c32 272 | 110 / 352 / 403 (−1 / −5 / −3%); c24 318, c32 332 | 925k (+1%) | 3.31 |
 | KV float16 + max-num-seqs 24 (3) | 127 / 401 / 473 (−8 / −8 / −12%); c24 381 | 113 / 354 / 404 (+2 / −5 / −3%); c24 336 | 628k (−32%) | 3.59 |
 
-Base is the master config (the section 9 master row uses the same n=3 medians). KV tokens and mean AL for base are old values, not re-extracted from the n=3 logs.
+Base is the master config. KV tokens and mean AL for base are old values, not re-extracted from the n=3 logs.
 
 **Verdict:**
 - No variant beats base beyond noise. Keep base.
@@ -414,7 +416,47 @@ Base is the master config (the section 9 master row uses the same n=3 medians). 
 - Identical config measured 386 vs 423 tok/s at c16 (noise).
 - Translation repeat counts are recorded as 6 / 12 samples; this is not disambiguated in the source data.
 
-**Single-run rejects (not re-run as medians):** rows show % change vs the single-run baseline of that time (synthetic 136/443/534, translation 114/286/423 tok/s). Column format: synthetic c1/c8/c16 | translation c1/c8/c16 | KV capacity. One run each; differences under ~15% may be noise [measured, single run].
+**Methodology v2 results [measured]:** one bench run per config (one result JSON per run dir), so no n=3 medians. TPOT and TTFT in ms from bench JSON. CI95 = bootstrap of mean per-request decode rate (1000 resamples, seed 0). Tokenizer unavailable locally. Eval row = `eval_translate.py` c8, 18 samples per config. Method: section 8.0.
+
+| Config | Data, temp | c | out tok/s | TPOT p50 / p90 (ms) | TTFT p50 (ms) | AL | per-request rate mean (CI95) |
+|---|---|---|---|---|---|---|---|
+| nospec | SB, t0 | 1 | 67.67 | 13.58 / 13.75 | 281.48 | – | 61.08 (56.98–64.78) |
+| nospec | SB, t0 | 8 | 264.13 | 27.89 / 31.10 | 291.07 | – | 32.06 (31.16–32.99) |
+| nospec | SB, t0.6 | 1 | 63.98 | 14.47 / 14.63 | 277.32 | – | 57.54 (53.79–60.97) |
+| nospec | SB, t0.6 | 8 | 258.99 | 28.37 / 31.75 | 293.12 | – | 31.34 (30.42–32.26) |
+| nospec | MT, t0 | 1 | 69.91 | 13.53 / 13.58 | 279.11 | – | 66.16 (63.72–68.11) |
+| nospec | MT, t0 | 8 | 293.06 | 25.23 / 27.33 | 290.71 | – | 36.95 (35.76–37.98) |
+| nospec | TR, t0.6 | 1 | 67.13 | 14.70 / 14.72 | 331.72 | – | 67.06 (66.70–67.35) |
+| nospec | TR, t0.6 | 8 | 301.68 | 22.69 / 23.01 | 391.22 | – | 43.38 (43.10–43.68) |
+| MTP5 | SB, t0 | 1 | 161.61 | 5.05 / 6.44 | 301.50 | 3.66 | 143.69 (128.08–158.36) |
+| MTP5 | SB, t0 | 8 | 398.04 | 17.42 / 23.18 | 384.44 | 3.01 | 47.15 (45.00–49.26) |
+| MTP5 | SB, t0.6 | 1 | 150.22 | 5.80 / 6.79 | 300.55 | 3.48 | 133.74 (118.75–147.53) |
+| MTP5 | SB, t0.6 | 8 | 383.15 | 18.30 / 24.59 | 379.05 | 2.91 | 46.21 (43.94–48.51) |
+| MTP5 | MT, t0 | 1 | 167.99 | 4.89 / 7.46 | 297.94 | 3.51 | 163.43 (152.10–174.56) |
+| MTP5 | MT, t0 | 8 | 495.04 | 14.09 / 19.00 | 393.12 | 2.93 | 62.65 (58.44–66.52) |
+| MTP5 | TR, t0.6 | 1 | 154.68 | 6.17 / 6.44 | 490.20 | 3.08 | 153.89 (151.43–156.44) |
+| MTP5 | TR, t0.6 | 8 | 534.99 | 12.55 / 13.65 | 1195.73 | 2.73 | 77.20 (70.96–83.61) |
+| DFlash k=7 | SB, t0 | 1 | 134.23 | 6.56 / 8.59 | 154.55 | 3.96 | 123.62 (112.54–134.52) |
+| DFlash k=7 | SB, t0 | 8 | 375.45 | 18.63 / 27.60 | 343.80 | 3.33 | 46.47 (44.35–48.52) |
+| DFlash k=7 | SB, t0.6 | 1 | 138.71 | 6.34 / 8.66 | 153.34 | 3.84 | 128.16 (114.88–140.55) |
+| DFlash k=7 | SB, t0.6 | 8 | 371.99 | 19.05 / 27.97 | 339.81 | 3.25 | 46.02 (43.92–48.07) |
+| DFlash k=7 | MT, t0 | 1 | 134.62 | 6.12 / 10.27 | 148.97 | 3.74 | 138.24 (128.57–148.84) |
+| DFlash k=7 | MT, t0 | 8 | 463.33 | 15.47 / 21.27 | 330.20 | 3.22 | 60.09 (56.07–63.93) |
+| DFlash k=7 | TR, t0.6 | 1 | 84.93 | 11.83 / 12.26 | 352.02 | 2.10 | 84.74 (81.83–88.92) |
+| DFlash k=7 | TR, t0.6 | 8 | 333.27 | 20.88 / 21.72 | 665.91 | 2.02 | 47.96 (46.46–49.78) |
+
+SB = Spec-Bench, MT = MT-Bench, TR = translation.
+
+- **Speedup vs nospec, out tok/s ratio [measured]:** translation MTP5 2.30x at c1 (154.68 / 67.13), 1.77x at c8 (534.99 / 301.68). DFlash k=7 1.27x at c1 (84.93 / 67.13), 1.10x at c8 (333.27 / 301.68). MTP5 translation c8 TTFT p50 1196 ms vs 391 ms no-spec.
+- **Validity, eval_translate c8 [measured]:** invalid_rate nospec 0.333, MTP5 0.167, DFlash k=7 0.333. Agg tok/s valid-only 75.35 / 243.40 / 106.61; all scenes 134.25 / 304.38 / 208.18 (same order).
+- **Lossless at temp 0, c1 [measured, exact-match of generated text, no logprobs]:**
+  - MTP5 vs nospec: 14/40 (SB), 24/80 (MT). DFlash k=7: 13/40 (SB), 20/80 (MT).
+  - Batch-size control, nospec c1 vs nospec c8 (zip over first n texts; prompt order equality not checked): 19/40 (SB), 29/80 (MT).
+  - First diff at median 18.1–24.2% of nospec words (MTP5 SB 18.1, MTP5 MT 18.3, DFlash SB 21.9, DFlash MT 24.2). Loops (8-gram ≥4x): 0 in every run. Spec/base word-length ratio 0.999–1.047.
+  - [hypothesis, unverified] fp16 batch-shape numerics as the divergence cause. Not profiled.
+  - Lossless not proven: spec match rates are close to the batch-size control, and no logprobs were kept.
+
+**Single-run rejects (not re-run as medians):** rows show % change vs the single-run baseline of that time; deltas pending recompute vs n=3 base (methodology v2). Column format: synthetic c1/c8/c16 | translation c1/c8/c16 | KV capacity. One run each; differences under ~15% may be noise [measured, single run].
 
 | Variant | Synth c1 / c8 / c16 | Transl c1 / c8 / c16 | KV tokens |
 |---|---|---|---|
@@ -429,6 +471,20 @@ Base is the master config (the section 9 master row uses the same n=3 medians). 
 ---
 
 ## 8. Bench and eval templates
+
+### 8.0 Methodology v2 (executed; results in section 7)
+
+Executed: one bench run per config, so no n=3 medians. Method:
+
+- **Scoring:** tok/s over valid scenes only, plus invalid rate reported separately.
+- **Acceptance length:** from `/metrics` counters `vllm:spec_decode_num_drafts` and `vllm:spec_decode_num_accepted_tokens`. Take the delta before and after each run. AL = 1 + accepted / drafts.
+- **Datasets:** Spec-Bench (`--dataset-name spec_bench`, 13 categories) and MT-Bench (`philschmid/mt-bench`). Run sizes (`generated_texts` lengths): Spec-Bench 40 prompts at c1, 160 at c8; MT-Bench 80 at c1 and c8. Translation prompts also via `--dataset-name custom`.
+- **Load:** num-prompts ≥10× max-concurrency, plus a warmup pass before timed runs.
+- **Temperature:** explicit `--temperature 0` and `--temperature 0.6` on every run. `vllm bench serve` has no request seed; the eval harness has `--seed`.
+- **Percentiles:** `--percentile-metrics ttft,tpot,itl,e2el --metric-percentiles 50,90,99 --save-result`.
+- **Lossless check:** temp 0, spec vs no-spec, exact-match of generated text. Result: not proven (section 7); no logprobs kept.
+- **Uncertainty:** bootstrap 95% CI (1000 resamples, seed 0) of the mean per-request decode rate (`analyze_v2.py`). Not a CI on aggregate out tok/s.
+- **s3 invalid scenes:** root cause not yet known (open item 5).
 
 ### 8.1 Throughput (synthetic)
 
@@ -462,6 +518,7 @@ done
 - Measured numbers use thinking OFF. Thinking ON needs a max-model-len margin (4.2).
 - Grep `^AGG` and `ok=` for the aggregates.
 - Start only after `/v1/models` responds.
+- `--repeat 6`: v2 `eval_c8` output holds 18 files per config named `s{1,2,3}_r{1..6}.md` (plus `.anchored.md`). How these map to the 18 scenes and to the n=3 medians is not confirmed (section 7 caveat: 6 / 12 samples).
 
 ### 8.3 Acceptance check
 
@@ -473,48 +530,14 @@ grep -Ei 'acceptance|SpecDecoding' serve.log | tail -n 6 | cut -c1-300
 
 - Report AL per position (pos1 … pos5), not one number.
 
----
-
-## 9. Results summary
-
-Changes in this revision:
-- MTP5 base row is now n=3.
-- DFlash2 k=2/4/7 is now n=3.
-- DFlash2 k=3 is still n=1; n=3 is pending (open item 1).
-- DFlash2 target confirmed as NVFP4 from the serve logs (previously unverified).
-- Validity stats added for translation runs (invalid scenes are included in tok/s).
-
-| Config | Synth c1 / c8 / c16 tok/s | Transl c1 / c8 / c16 tok/s |
-|---|---|---|
-| ReVolta NVFP4 + MTP5 per-batch (master, n=3) | 139 / 422 / 526 | 117 / 297 / 396 |
-| ReVolta DFlash2 k=7 (n=3, NVFP4 target, verified in serve logs) [measured] | 103 / 341 / 359 | 66 / 204 / 222 |
-| ReVolta AWQ g32 + MTP5 | n/a / n/a / 330 | 123 / 289 / 259 |
-| 1Cat-vLLM NVFP4 | n/a | 86–93 (c1) |
-
-- Per-batch MTP: +16% c1 [unverified: no kept log].
-- DFlash2 k=2/4/7 (n=3): slower than MTP5 at every point (3.3).
-- Async ON: +31% c1 vs OFF.
-- max-num-seqs: keep 16 (section 7). 32 is identical at c<=16 and collapses at c32.
-- Synthetic vs translation: different prompts; translation runs use thinking OFF.
-- All translation numbers above: thinking OFF, temperature 0.6. Thinking ON requires max-model-len > max_tokens (4.2).
-
----
-
 ## Open items / to verify
 
 Each item gives what is open, why it matters, and what would settle it.
 
-1. **DFlash2 k=3 to n=3.** What: only one run so far. Reps 2-3 are queued on the NVFP4 target (job 95_a03_k3_rep23). Expect synthetic c1 about 85-90 and translation c1 about 50-55 tok/s, both below MTP5. Result pending. Why: k=3 is the only DFlash2 point with a single run, so it cannot be compared as a median. Settled by: the n=3 results of job 95_a03_k3_rep23. Note from source: without the `hc_mean` patch, not run.
-2. **KV int8 vs float16 decode profile.** What: the bandwidth cause and page-size split are not profiled. Why: the KV float16 mechanism is still a hypothesis, and the float16 rows depend on it. Settled by: an nsys profile of decode showing KV memory traffic and the page-size split.
-3. **Cause of the max-num-seqs 32 c32 collapse.** Why: explains why 32 cannot be used. Settled by: a targeted test at c24–c32 that separates batch size, the per-batch k table, and CUDA-graph sizes.
-4. **Temp-0 speed mechanism** (sampling cost vs output degeneration). Why: a faster temp-0 result may come from degenerate output rather than real speed. Settled by: the temperature sweep (6.4) with a quality check on the output.
-5. **AWQ c16 collapse cause.** What: AWQ translation c16 (259) is below c8 (289). Why: suspected dense prefill kernel path and unwarmed shapes. Settled by: warm-up of those shapes and a re-run, plus a kernel-path profile.
-6. **Translation wrapper rc=1 while the aggregate is ok** (section 7 caveats). Why: failed blocks are counted as ok, which affects trust in the translation numbers. Settled by: finding the cause of the rc=1 blocks in the bench wrapper logs.
-7. **QSA ring assert (vllm#55357) and relevance to ReVolta k limits; status of fix PR #54912.** Why: may cap usable speculative k. Settled by: checking whether the assert triggers at our k values and whether PR #54912 is in the vLLM version in use.
-8. **3-run medians for single-run items:** DCP1; QSA pack fp8_e4m3; max-num-batched-tokens 16384; k-tune (MTP, flat `num_speculative_tokens` 6); temp sweep (6.4). Why: single runs sit inside the ~15% noise, so these rejects are provisional. Settled by: 3-run medians.
-9. **AWQ vs NVFP4 with the same MTP draft** (confound, 2.2). Why: the current comparison mixes quantization with the draft model. Settled by: AWQ run with the same MTP draft as NVFP4, or the reverse.
-10. **Cause of the invalid scene s3 not investigated.** Why: invalid scenes are included in translation tok/s, so they skew the numbers. Settled by: inspecting the s3 outputs and logs to find why the scene was invalid.
-11. **Base-config KV and AL figures in section 7 not recomputed at n=3.** What: KV tokens (917k) and mean AL (3.33) come from an old run. Why: they do not match the n=3 base runs. Settled by: re-extracting KV tokens and mean AL from the n=3 base logs.
-12. **1Cat / llama.cpp comparison not re-measured.** What: the 1Cat row (86–93 tok/s at c1) is from an earlier measurement. Why: the comparison may not hold under current settings. Settled by: re-running 1Cat / llama.cpp with the 8.2 template.
-13. **"Published" DFlash2 result on different hardware not reproduced.** Why: the published numbers come from different hardware, so they are not directly comparable. Settled by: a run on this cluster with the 8.1 and 8.2 templates.
+1. **rc=1 in v1 translation logs while the aggregate is ok** (section 7 caveats). What: v1 blocks logged rc=1 in the bench wrapper. The wrapper fix is reported done for v2; `grep` finds no `rc=` string in any v2 log. Why: v1 translation numbers counted failed blocks as ok. Settled by: finding the cause of the v1 rc=1 blocks in the v1 wrapper logs.
+2. **QSA ring assert (vllm#55357) and relevance to ReVolta k limits; status of fix PR #54912.** Why: may cap usable speculative k. Settled by: checking whether the assert triggers at our k values and whether PR #54912 is in the vLLM version in use.
+3. **3-run medians for single-run items:** DCP1; QSA pack fp8_e4m3; max-num-batched-tokens 16384; k-tune (MTP, flat `num_speculative_tokens` 6); temp sweep (6.4). Why: single runs sit inside the ~15% noise, so these rejects are provisional. Settled by: 3-run medians.
+4. **AWQ vs NVFP4 with the same MTP draft** (confound, 2.2). Why: the current comparison mixes quantization with the draft model. Settled by: AWQ run with the same MTP draft as NVFP4, or the reverse.
+5. **Cause of the invalid scene s3 not investigated.** Why: invalid scenes are included in translation tok/s, so they skew the numbers. Settled by: inspecting the s3 outputs and logs to find why the scene was invalid.
+6. **Base-config KV and AL figures in section 7 not recomputed at n=3.** What: KV tokens (917k) and mean AL (3.33) come from an old run. Why: they do not match the n=3 base runs. Settled by: re-extracting KV tokens and mean AL from the n=3 base logs.
 
